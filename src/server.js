@@ -10,9 +10,22 @@ const { connectDb, getDb } = require('./db');
 
 const app = express();
 const port = Number(process.env.PORT || 4000);
+let dbConnectPromise;
+
+function ensureDbConnected() {
+  if (!dbConnectPromise) {
+    dbConnectPromise = connectDb().catch((error) => {
+      dbConnectPromise = undefined;
+      throw error;
+    });
+  }
+  return dbConnectPromise;
+}
 
 // — File upload setup (photos & videos → stored on disk, metadata → MongoDB) —
-const uploadsDir = path.join(__dirname, '..', 'uploads');
+const uploadsDir = process.env.VERCEL
+  ? path.join('/tmp', 'uploads')
+  : path.join(__dirname, '..', 'uploads');
 if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
@@ -34,6 +47,15 @@ app.use(cors());
 app.use(express.json());
 app.use('/uploads', express.static(uploadsDir));
 
+app.use(async (_req, _res, next) => {
+  try {
+    await ensureDbConnected();
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
+
 const toDateKey = (date) => {
   const d = new Date(date);
   if (Number.isNaN(d.getTime())) return null;
@@ -43,6 +65,10 @@ const toDateKey = (date) => {
 };
 
 const normalizeEmail = (value) => value?.toString().trim().toLowerCase() || '';
+
+app.get('/', (_req, res) => {
+  res.json({ ok: true, message: 'Backend API is live' });
+});
 
 app.get('/health', async (_req, res) => {
   try {
@@ -358,7 +384,7 @@ app.get('/analytics/seven-day', async (_req, res) => {
 
 async function start() {
   try {
-    await connectDb();
+    await ensureDbConnected();
     app.listen(port, () => {
       console.log(`Backend API running at http://localhost:${port}`);
     });
@@ -368,4 +394,8 @@ async function start() {
   }
 }
 
-start();
+if (require.main === module) {
+  start();
+}
+
+module.exports = app;
