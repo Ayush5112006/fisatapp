@@ -1,6 +1,7 @@
 require('dotenv').config();
 
 const cors = require('cors');
+const { del, put } = require('@vercel/blob');
 const express = require('express');
 const fs = require('fs');
 const multer = require('multer');
@@ -22,7 +23,9 @@ function ensureDbConnected() {
   return dbConnectPromise;
 }
 
-// — File upload setup (photos & videos → stored on disk, metadata → MongoDB) —
+const hasBlobToken = Boolean(process.env.BLOB_READ_WRITE_TOKEN);
+
+// — File upload setup (photos & videos) —
 const uploadsDir = process.env.VERCEL
   ? path.join('/tmp', 'uploads')
   : path.join(__dirname, '..', 'uploads');
@@ -30,7 +33,7 @@ if (!fs.existsSync(uploadsDir)) {
   fs.mkdirSync(uploadsDir, { recursive: true });
 }
 
-const diskStorage = multer.diskStorage({
+const localDiskStorage = multer.diskStorage({
   destination: (_req, _file, cb) => cb(null, uploadsDir),
   filename: (_req, file, cb) => {
     const safe = file.originalname.replace(/[^A-Za-z0-9._-]/g, '_');
@@ -38,9 +41,22 @@ const diskStorage = multer.diskStorage({
   },
 });
 
+const blobMemoryStorage = multer.memoryStorage();
+
+const allowedMimePrefixes = ['image/', 'video/'];
+const multerFileFilter = (_req, file, cb) => {
+  const mime = (file.mimetype || '').toLowerCase();
+  const allowed = allowedMimePrefixes.some((prefix) => mime.startsWith(prefix));
+  if (!allowed) {
+    return cb(new Error('Only image and video files are allowed.'));
+  }
+  cb(null, true);
+};
+
 const upload = multer({
-  storage: diskStorage,
+  storage: hasBlobToken ? blobMemoryStorage : localDiskStorage,
   limits: { fileSize: 100 * 1024 * 1024 }, // 100 MB
+  fileFilter: multerFileFilter,
 });
 
 app.use(cors());
@@ -284,12 +300,37 @@ app.post('/gallery/upload', upload.single('file'), async (req, res) => {
 
   const { mediaType, eventName, uploadedBy, originalFileName } = req.body || {};
   if (!mediaType || !uploadedBy) {
-    fs.unlink(req.file.path, () => {});
+    if (req.file.path) fs.unlink(req.file.path, () => {});
     return res.status(400).json({ message: 'mediaType and uploadedBy are required' });
   }
 
-  const host = process.env.BASE_URL || `http://localhost:${port}`;
-  const url = `${host}/uploads/${req.file.filename}`;
+  let url;
+  let filename = req.file.filename || '';
+  let blobPath = '';
+
+  if (hasBlobToken) {
+    if (!req.file.buffer) {
+      return res.status(500).json({ message: 'Upload buffer missing.' });
+    }
+
+    const safeName = (originalFileName || req.file.originalname || 'upload')
+      .replace(/[^A-Za-z0-9._-]/g, '_');
+    const key = `gallery/${Date.now()}_${safeName}`;
+
+    const blob = await put(key, req.file.buffer, {
+      access: 'public',
+      token: process.env.BLOB_READ_WRITE_TOKEN,
+      contentType: req.file.mimetype || undefined,
+      addRandomSuffix: false,
+    });
+
+    url = blob.url;
+    blobPath = blob.pathname || '';
+    filename = blob.pathname || safeName;
+  } else {
+    const host = process.env.BASE_URL || `http://localhost:${port}`;
+    url = `${host}/uploads/${req.file.filename}`;
+  }
 
   const result = await db.collection('gallery').insertOne({
     url,
@@ -297,7 +338,8 @@ app.post('/gallery/upload', upload.single('file'), async (req, res) => {
     eventName: eventName || '',
     uploadedBy,
     originalFileName: originalFileName || req.file.originalname || '',
-    filename: req.file.filename,
+    filename,
+    blobPath,
     createdAt: new Date().toISOString(),
   });
 
@@ -337,8 +379,14 @@ app.delete('/gallery/:id', async (req, res) => {
   const item = await db.collection('gallery').findOne({ _id: new ObjectId(id) });
   await db.collection('gallery').deleteOne({ _id: new ObjectId(id) });
 
-  // Remove the physical file from disk if it was uploaded via /gallery/upload
-  if (item?.filename) {
+  // Remove media from blob storage or local disk.
+  if (item?.blobPath && hasBlobToken) {
+    try {
+      await del(item.url, { token: process.env.BLOB_READ_WRITE_TOKEN });
+    } catch (_error) {
+      // Ignore cleanup failure to keep delete operation resilient.
+    }
+  } else if (item?.filename) {
     fs.unlink(path.join(uploadsDir, item.filename), () => {});
   }
 
